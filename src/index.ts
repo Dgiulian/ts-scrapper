@@ -1,4 +1,4 @@
-import { getHTML } from "./crawl";
+import { crawlPage } from "./crawl";
 
 async function main() {
   const args = process.argv.slice(2); // Remove first two elements (node and script path)
@@ -16,8 +16,9 @@ async function main() {
   const baseURL = args[0];
   console.log(`Starting crawler at baseURL: ${baseURL}`);
 
-  // Call getHTML with the base_url
-  await getHTML(baseURL);
+  // Call crawlPage with the base_url
+  const pages = await crawlPage(baseURL);
+  console.log(pages);
 
   process.exit(0);
 }

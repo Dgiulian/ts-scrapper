@@ -1,4 +1,5 @@
 import { JSDOM } from "jsdom";
+
 export function normalizeURL(url: string): string {
   try {
     // Create a URL object to parse the URL
@@ -85,14 +86,14 @@ export function getURLsFromHTML(html: string, baseURL: string): string[] {
   }
 }
 
-export async function getHTML(url: string): Promise<void> {
+export async function getHTML(url: string): Promise<string> {
   try {
     const response = await fetch(url);
 
     // Check if HTTP status code is an error-level code (400+)
     if (response.status >= 400) {
       console.error(`Error: HTTP ${response.status} - ${response.statusText}`);
-      return;
+      return "";
     }
 
     // Check if content-type header is text/html
@@ -101,13 +102,69 @@ export async function getHTML(url: string): Promise<void> {
       console.error(
         `Error: Content-Type is not text/html. Got: ${contentType}`
       );
-      return;
+      return "";
     }
 
-    // Print the HTML body as a string
-    const html = await response.text();
-    console.log(html);
+    // Return the HTML body as a string
+    return await response.text();
   } catch (error) {
     console.error(`Error fetching URL: ${error}`);
+    return "";
+  }
+}
+
+export async function crawlPage(
+  baseURL: string,
+  currentURL: string = baseURL,
+  pages: Record<string, number> = {}
+): Promise<Record<string, number>> {
+  // Check if currentURL is on the same domain as baseURL
+  try {
+    const baseURLObj = new URL(baseURL);
+    const currentURLObj = new URL(currentURL);
+
+    // Compare hostnames (after removing www prefix)
+    const baseHostname = baseURLObj.hostname.replace(/^www\./, "");
+    const currentHostname = currentURLObj.hostname.replace(/^www\./, "");
+
+    if (baseHostname !== currentHostname) {
+      return pages;
+    }
+
+    // Normalize the current URL
+    const normalizedURL = normalizeURL(currentURL);
+
+    // If we've already seen this URL, increment count and return
+    if (pages[normalizedURL]) {
+      pages[normalizedURL]++;
+      return pages;
+    }
+
+    // Add the URL to our pages object with count of 1
+    pages[normalizedURL] = 1;
+
+    // Print statement to watch crawler in real-time
+    console.log(`Crawling: ${currentURL}`);
+
+    // Get HTML from the current URL
+    const html = await getHTML(currentURL);
+
+    // If we couldn't get HTML, return current pages
+    if (!html) {
+      return pages;
+    }
+
+    // Get all URLs from the HTML
+    const urls = getURLsFromHTML(html, baseURL);
+
+    // Recursively crawl each URL found on the page
+    for (const url of urls) {
+      pages = await crawlPage(baseURL, url, pages);
+    }
+
+    return pages;
+  } catch (error) {
+    console.error(`Error crawling ${currentURL}: ${error}`);
+    return pages;
   }
 }
