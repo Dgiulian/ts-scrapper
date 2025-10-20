@@ -1,4 +1,13 @@
 import { JSDOM } from "jsdom";
+import pLimit from "p-limit";
+
+export interface ExtractedPageData {
+  url: string;
+  h1: string;
+  first_paragraph: string;
+  outgoing_links: string[];
+  image_urls: string[];
+}
 
 export function normalizeURL(url: string): string {
   try {
@@ -60,18 +69,46 @@ export function getURLsFromHTML(html: string, baseURL: string): string[] {
       const href = anchor.getAttribute("href");
       if (href) {
         try {
-          // Convert relative URLs to absolute URLs
-          const absoluteURL = new URL(href, baseURL).href;
-          // For getURLsFromHTML, we want to match test expectations
-          // Remove trailing slash if the original href didn't have one
-          let normalizedURL = absoluteURL;
-          if (absoluteURL.endsWith("/") && absoluteURL.length > 1) {
-            // If the original href didn't have a trailing slash, remove it
-            if (!href.endsWith("/")) {
-              normalizedURL = absoluteURL.slice(0, -1);
+          // Check if href is already an absolute URL (starts with http:// or https://)
+          if (href.startsWith("http://") || href.startsWith("https://")) {
+            // For absolute URLs, use as-is but handle trailing slash logic
+            if (href.endsWith("/")) {
+              urls.push(href);
+            } else {
+              // Remove trailing slash if the original href didn't have one
+              const url = new URL(href);
+              if (url.pathname === "/" && !href.endsWith("/")) {
+                urls.push(href);
+              } else {
+                urls.push(href);
+              }
+            }
+          } else {
+            // For relative URLs, resolve them relative to baseURL
+            // Ensure baseURL ends with / for proper relative resolution
+            const normalizedBaseURL = baseURL.endsWith("/")
+              ? baseURL
+              : baseURL + "/";
+            const absoluteURL = new URL(href, normalizedBaseURL).href;
+
+            // Handle trailing slash logic for relative URLs
+            if (href.endsWith("/")) {
+              urls.push(absoluteURL);
+            } else {
+              // Remove trailing slash if the original href didn't have one
+              // unless it's just the root path
+              if (absoluteURL.endsWith("/") && absoluteURL.length > 1) {
+                const urlObj = new URL(absoluteURL);
+                if (urlObj.pathname !== "/") {
+                  urls.push(absoluteURL.slice(0, -1));
+                } else {
+                  urls.push(absoluteURL);
+                }
+              } else {
+                urls.push(absoluteURL);
+              }
             }
           }
-          urls.push(normalizedURL);
         } catch (error) {
           // If URL parsing fails, push the original href
           urls.push(href);
@@ -88,7 +125,11 @@ export function getURLsFromHTML(html: string, baseURL: string): string[] {
 
 export async function getHTML(url: string): Promise<string> {
   try {
-    const response = await fetch(url);
+    const response = await fetch(url, {
+      headers: {
+        "User-Agent": "BootCrawler/1.0",
+      },
+    });
 
     // Check if HTTP status code is an error-level code (400+)
     if (response.status >= 400) {
@@ -113,12 +154,13 @@ export async function getHTML(url: string): Promise<string> {
   }
 }
 
+// Recursive crawlPage function
 export async function crawlPage(
   baseURL: string,
   currentURL: string = baseURL,
   pages: Record<string, number> = {}
 ): Promise<Record<string, number>> {
-  // Check if currentURL is on the same domain as baseURL
+  // Make sure currentURL is on the same domain as baseURL
   try {
     const baseURLObj = new URL(baseURL);
     const currentURLObj = new URL(currentURL);
@@ -130,41 +172,244 @@ export async function crawlPage(
     if (baseHostname !== currentHostname) {
       return pages;
     }
-
-    // Normalize the current URL
-    const normalizedURL = normalizeURL(currentURL);
-
-    // If we've already seen this URL, increment count and return
-    if (pages[normalizedURL]) {
-      pages[normalizedURL]++;
-      return pages;
-    }
-
-    // Add the URL to our pages object with count of 1
-    pages[normalizedURL] = 1;
-
-    // Print statement to watch crawler in real-time
-    console.log(`Crawling: ${currentURL}`);
-
-    // Get HTML from the current URL
-    const html = await getHTML(currentURL);
-
-    // If we couldn't get HTML, return current pages
-    if (!html) {
-      return pages;
-    }
-
-    // Get all URLs from the HTML
-    const urls = getURLsFromHTML(html, baseURL);
-
-    // Recursively crawl each URL found on the page
-    for (const url of urls) {
-      pages = await crawlPage(baseURL, url, pages);
-    }
-
-    return pages;
   } catch (error) {
-    console.error(`Error crawling ${currentURL}: ${error}`);
+    console.error(`Error parsing URLs: ${error}`);
     return pages;
   }
+
+  // Get a normalized version of the currentURL
+  const normalizedURL = normalizeURL(currentURL);
+
+  // If we've already seen this URL, increment count and return
+  if (pages[normalizedURL]) {
+    pages[normalizedURL]++;
+    return pages;
+  }
+
+  // Add entry to pages object with count of 1
+  pages[normalizedURL] = 1;
+
+  // Print statement to watch crawler in real-time
+  console.log(`Crawling: ${currentURL}`);
+
+  // Get the HTML from the current URL
+  const html = await getHTML(currentURL);
+
+  // If we couldn't get HTML, return current pages
+  if (!html) {
+    return pages;
+  }
+
+  // Get all the URLs from the response body HTML
+  const urls = getURLsFromHTML(html, baseURL);
+
+  // Recursively crawl each URL found on the page
+  for (const url of urls) {
+    pages = await crawlPage(baseURL, url, pages);
+  }
+
+  // Return the updated pages object
+  return pages;
+}
+
+// ConcurrentCrawler class
+export class ConcurrentCrawler {
+  private baseURL: string;
+  private pages: Record<string, ExtractedPageData>;
+  private limit: ReturnType<typeof pLimit>;
+  private maxPages?: number;
+
+  constructor(baseURL: string, maxConcurrency: number = 1, maxPages?: number) {
+    this.baseURL = baseURL;
+    this.pages = {};
+    this.limit = pLimit(maxConcurrency);
+    this.maxPages = maxPages;
+  }
+
+  private hasVisited(normalizedURL: string): boolean {
+    return normalizedURL in this.pages;
+  }
+
+  private canAddPage(): boolean {
+    // Check if we've reached the maximum number of pages
+    return !this.maxPages || Object.keys(this.pages).length < this.maxPages;
+  }
+
+  private async getHTML(currentURL: string): Promise<string> {
+    return await this.limit(async () => {
+      try {
+        const response = await fetch(currentURL, {
+          headers: {
+            "User-Agent": "BootCrawler/1.0",
+          },
+        });
+
+        // Check if HTTP status code is an error-level code (400+)
+        if (response.status >= 400) {
+          console.error(
+            `Error: HTTP ${response.status} - ${response.statusText}`
+          );
+          return "";
+        }
+
+        // Check if content-type header is text/html
+        const contentType = response.headers.get("content-type");
+        if (!contentType || !contentType.includes("text/html")) {
+          console.error(
+            `Error: Content-Type is not text/html. Got: ${contentType}`
+          );
+          return "";
+        }
+
+        // Return the HTML body as a string
+        return await response.text();
+      } catch (error) {
+        console.error(`Error fetching URL: ${error}`);
+        return "";
+      }
+    });
+  }
+
+  private async crawlPage(currentURL: string): Promise<void> {
+    // Check if currentURL is on the same domain as baseURL
+    try {
+      const baseURLObj = new URL(this.baseURL);
+      const currentURLObj = new URL(currentURL);
+
+      // Compare hostnames (after removing www prefix)
+      const baseHostname = baseURLObj.hostname.replace(/^www\./, "");
+      const currentHostname = currentURLObj.hostname.replace(/^www\./, "");
+
+      if (baseHostname !== currentHostname) {
+        return;
+      }
+
+      // Normalize the current URL
+      const normalizedURL = normalizeURL(currentURL);
+
+      // If we've already visited this page or reached max pages, return early
+      if (this.hasVisited(normalizedURL) || !this.canAddPage()) {
+        return;
+      }
+
+      // Mark as visited by adding a placeholder (will be replaced with actual data)
+      this.pages[normalizedURL] = {
+        url: currentURL,
+        h1: "",
+        first_paragraph: "",
+        outgoing_links: [],
+        image_urls: [],
+      };
+
+      // Print statement to watch crawler in real-time
+      console.log(`Crawling: ${currentURL}`);
+
+      // Get HTML from the current URL
+      const html = await this.getHTML(currentURL);
+
+      // If we couldn't get HTML, return
+      if (!html) {
+        return;
+      }
+
+      // Extract page data and store it
+      const pageData = extractPageData(html, currentURL);
+      this.pages[normalizedURL] = pageData;
+
+      // Get all URLs from the HTML
+      const urls = getURLsFromHTML(html, this.baseURL);
+
+      // Create an array of promises for each URL by calling this.crawlPage(nextURL)
+      const crawlPromises = urls.map((url) => this.crawlPage(url));
+
+      // Use Promise.all() to await all the concurrent crawl promises
+      await Promise.all(crawlPromises);
+    } catch (error) {
+      console.error(`Error crawling ${currentURL}: ${error}`);
+    }
+  }
+
+  public async crawl(): Promise<Record<string, ExtractedPageData>> {
+    await this.crawlPage(this.baseURL);
+    return this.pages;
+  }
+}
+
+// Function to crawl a site asynchronously
+export async function crawlSiteAsync(
+  baseURL: string,
+  maxConcurrency: number = 1,
+  maxPages?: number
+): Promise<Record<string, ExtractedPageData>> {
+  const crawler = new ConcurrentCrawler(baseURL, maxConcurrency, maxPages);
+  return await crawler.crawl();
+}
+
+export function getH1FromHTML(html: string): string {
+  try {
+    const dom = new JSDOM(html);
+    const doc = dom.window.document;
+    const h1 = doc.querySelector("h1");
+    return (h1?.textContent ?? "").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function getFirstParagraphFromHTML(html: string): string {
+  try {
+    const dom = new JSDOM(html);
+    const doc = dom.window.document;
+
+    const main = doc.querySelector("main");
+    const p = main?.querySelector("p") ?? doc.querySelector("p");
+    return (p?.textContent ?? "").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function getImageURLsFromHTML(html: string, baseURL: string): string[] {
+  try {
+    const dom = new JSDOM(html);
+    const imageElements = dom.window.document.body.querySelectorAll("img");
+
+    const urls: string[] = [];
+
+    for (const img of imageElements) {
+      const src = img.getAttribute("src");
+      if (src) {
+        try {
+          if (src.startsWith("http://") || src.startsWith("https://")) {
+            urls.push(src);
+          } else {
+            const normalizedBaseURL = baseURL.endsWith("/")
+              ? baseURL
+              : baseURL + "/";
+            const absoluteURL = new URL(src, normalizedBaseURL).href;
+            urls.push(absoluteURL);
+          }
+        } catch (error) {
+          // If URL parsing fails, skip this image
+        }
+      }
+    }
+
+    return urls;
+  } catch (error) {
+    return [];
+  }
+}
+
+export function extractPageData(
+  html: string,
+  pageURL: string
+): ExtractedPageData {
+  return {
+    url: pageURL,
+    h1: getH1FromHTML(html),
+    first_paragraph: getFirstParagraphFromHTML(html),
+    outgoing_links: getURLsFromHTML(html, pageURL),
+    image_urls: getImageURLsFromHTML(html, pageURL),
+  };
 }
